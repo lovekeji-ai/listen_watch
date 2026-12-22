@@ -15,7 +15,9 @@ from listen_watch.db import (
     save_file_info,
 )
 
-load_dotenv()
+# 后台以项目配置为准，避免 macOS 启动环境遗留乱码或过期目录。
+# 被 CLI/测试导入时仍允许调用方提供临时环境覆盖。
+load_dotenv(Path(__file__).resolve().parent / ".env", override=__name__ == "__main__")
 
 # ── 日志配置 ──────────────────────────────────────────────────────
 LOG_DIR = Path.home() / ".listen_watch"
@@ -51,7 +53,10 @@ VOICE_MEMOS_DIR = os.getenv(
     "VOICE_MEMOS_DIR",
     str(Path.home() / "Library/Group Containers/group.com.apple.VoiceMemos.shared/Recordings"),
 )
-MAX_TRANSCRIBE_MINUTES = float(os.getenv("MAX_TRANSCRIBE_MINUTES", "10"))
+# MAX_TRANSCRIBE_MINUTES 仅作为旧配置的兼容默认值，不再跳过长录音。
+MEETING_THRESHOLD_MINUTES = float(os.getenv("MEETING_THRESHOLD_MINUTES", os.getenv("MAX_TRANSCRIBE_MINUTES", "10")))
+if MEETING_THRESHOLD_MINUTES <= 0:
+    MEETING_THRESHOLD_MINUTES = 10
 MIN_TRANSCRIBE_SECONDS = float(os.getenv("MIN_TRANSCRIBE_SECONDS", "3"))
 
 RETRY_DELAYS = [5, 15, 45]  # 指数退避间隔（秒）
@@ -126,30 +131,39 @@ def get_memo_title(path: Path) -> Optional[str]:
 
 
 # ── 核心处理 ──────────────────────────────────────────────────────
-def _transcribe_with_fallback(path: Path) -> str:
+def _transcribe_with_fallback(path: Path, meeting: bool = False):
     """主路：豆包；豆包抛异常或返回空 → 用本地 whisper 兜底（若已配置）。"""
-    from listen_watch.transcriber import transcribe as doubao_transcribe
+    from listen_watch.transcriber import transcribe_detailed, TranscriptionPending
+    from listen_watch.transcript import Transcript, save_transcript
     from listen_watch import local_whisper
 
     primary_error: Optional[Exception] = None
-    text = ""
+    result = Transcript(text="")
     try:
-        text = doubao_transcribe(path)
+        result = transcribe_detailed(path, meeting=meeting, deferred=True)
+    except TranscriptionPending:
+        raise  # 等待中的任务不是失败，不触发无说话人的本地兜底。
     except Exception as e:
         primary_error = e
         logger.warning("豆包转写异常: %s", e)
 
-    if text and text.strip():
-        return text
+    if result.text.strip():
+        return result
+    if result.terminal_reason == "silent_audio":
+        return result  # 服务已明确判为无有效语音，不进入会失败/重复收费的兜底重试。
 
     if not local_whisper.is_enabled():
         if primary_error is not None:
             raise primary_error
-        return text  # 主路成功但内容为空，且未配置兜底 → 维持空
+        return result
 
     logger.info("豆包结果不可用，启用本地 whisper 兜底: %s", path.name)
     try:
-        return local_whisper.transcribe(path)
+        result = Transcript(text=local_whisper.transcribe(path), provider="local_whisper")
+        if result.text.strip():
+            save_transcript(path, result)
+            logger.warning("使用本地兜底结果，未提供说话人信息: %s", path.name)
+        return result
     except Exception as e:
         logger.error("本地 whisper 兜底也失败: %s", e)
         if primary_error is not None:
@@ -157,41 +171,63 @@ def _transcribe_with_fallback(path: Path) -> str:
         raise
 
 
-def _process_once(path: Path) -> None:
-    """
-    执行处理流程（转写 → 写入 Obsidian）。
-    不再调用 AI 提取标题/摘要/待办，原文转写直接落盘。
-    """
+def _process_once(path: Path, duration: Optional[float] = None) -> None:
+    from listen_watch.locking import file_lock
+    from listen_watch.transcriber import TranscriptionPending
+    try:
+        with file_lock("recording:" + str(path.resolve()), blocking=False):
+            _process_once_locked(path, duration)
+    except BlockingIOError as exc:
+        raise TranscriptionPending(retry_after=5) from exc
+
+
+def _process_once_locked(path: Path, duration: Optional[float] = None) -> None:
+    """短录音写日记原文，长录音合并归档整理稿与逐字稿。"""
     from listen_watch.processor import ProcessedMemo
-    from listen_watch.obsidian import append_memo
+    from listen_watch.obsidian import append_memo, append_entry
+    from listen_watch.transcript import Transcript, load_transcript, save_transcript, source_id
 
-    recorded_at = parse_recorded_at(path)
+    recorded_at = parse_recorded_at(path) or datetime.fromtimestamp(path.stat().st_mtime)
+    if duration is None:
+        duration = get_audio_duration_seconds(path)
+    if duration is None:
+        raise ValueError("无法确认录音时长，保留待处理，避免误分流")
+    meeting = duration > MEETING_THRESHOLD_MINUTES * 60
 
-    # 阶段 1：转写（有缓存则跳过 OSS 上传和豆包调用）
-    text = get_transcription(path)
-    if text:
-        logger.info("使用缓存转写结果: %s", path.name)
-    else:
-        text = _transcribe_with_fallback(path)
-        save_transcription(path, text)
-        logger.info("转写结果: %s", text)
+    transcript = load_transcript(path)
+    if transcript is None:
+        cached_text = get_transcription(path)
+        if cached_text:
+            logger.info("使用缓存转写结果: %s", path.name)
+            transcript = Transcript(text=cached_text, provider="legacy_cache")
+            save_transcript(path, transcript)
+        else:
+            transcript = _transcribe_with_fallback(path, meeting=meeting)
+            save_transcription(path, transcript.text)
+            logger.info("转写结果已保存: %s (%d 字)", path.name, len(transcript.text))
 
-    if not text or not text.strip():
+    if not transcript.text or not transcript.text.strip():
         raise EmptyTranscriptionError(f"转写结果为空: {path.name}")
 
     memo_title = get_memo_title(path) or ""
     if memo_title:
         logger.info("录音标题: %s", memo_title)
+    if meeting:
+        from listen_watch.meeting import write_meeting
+        target, entry = write_meeting(path, transcript, recorded_at, duration, memo_title)
+        append_entry(entry, recorded_at, source_id(path))
+        logger.info("长录音整理稿和逐字稿已入库，已写入日记引用: %s", target.name)
+        return
     memo = ProcessedMemo(
         title="",
         summary="",
         todos=[],
         cleaned_text="",
-        original_text=text,
+        original_text=transcript.text,
         memo_title=memo_title,
     )
 
-    append_memo(memo, recorded_at=recorded_at)
+    append_memo(memo, recorded_at=recorded_at, source_key=source_id(path))
 
 
 def _get_today_unprocessed() -> list:
@@ -212,17 +248,9 @@ def _get_today_unprocessed() -> list:
     return result
 
 
-def _check_today_files() -> None:
-    """检查并处理今天录制的所有未处理语音文件（写入后触发的补漏扫描）。"""
-    missed = _get_today_unprocessed()
-    if missed:
-        logger.info("补漏扫描：发现 %d 个今日未处理文件", len(missed))
-        for p in missed:
-            on_new_memo(p, _check_missed=False)
-
-
-def on_new_memo(path: Path, _check_missed: bool = True) -> None:
+def on_new_memo(path: Path) -> None:
     """新录音文件就绪后的处理入口，含重复检测和指数退避重试。"""
+    from listen_watch.transcriber import TranscriptionPending
     if is_processed(path):
         logger.info("已处理过，跳过: %s", path.name)
         return
@@ -248,14 +276,12 @@ def on_new_memo(path: Path, _check_missed: bool = True) -> None:
 
     save_file_info(path, get_memo_title(path), duration)
 
-    if MAX_TRANSCRIBE_MINUTES > 0 and duration is not None and duration > MAX_TRANSCRIBE_MINUTES * 60:
-        logger.info(
-            "文件时长 %.1f 分钟，超过限制 %.0f 分钟，跳过转写，仅记录文件路径。",
-            duration / 60,
-            MAX_TRANSCRIBE_MINUTES,
-        )
-        mark_skipped(path)
-        return
+    if duration is None:
+        mark_failed(path)
+        raise ValueError(f"无法读取录音时长，稍后重试: {path.name}")
+    if duration >= 5 * 3600:
+        mark_failed(path)
+        raise ValueError("录音达到豆包单文件 5 小时限制，请拆分后处理")
 
     if MIN_TRANSCRIBE_SECONDS > 0 and duration is not None and duration < MIN_TRANSCRIBE_SECONDS:
         logger.info(
@@ -268,11 +294,11 @@ def on_new_memo(path: Path, _check_missed: bool = True) -> None:
     last_error = None
     for attempt, delay in enumerate(RETRY_DELAYS, start=1):
         try:
-            _process_once(path)
+            _process_once(path, duration)
             mark_success(path)
-            if _check_missed:
-                _check_today_files()
             return
+        except TranscriptionPending:
+            raise
         except EmptyTranscriptionError:
             mark_skipped(path)
             logger.info("转写为空，已跳过（不重试）: %s", path.name)
@@ -288,12 +314,16 @@ def on_new_memo(path: Path, _check_missed: bool = True) -> None:
         "处理失败，已达最大重试次数，跳过文件 %s: %s",
         path.name, last_error, exc_info=True,
     )
+    raise RuntimeError(f"录音处理失败，稍后重试: {path.name}") from last_error
 
 
 # ── 入口 ──────────────────────────────────────────────────────────
-if __name__ == "__main__":
+def run():
     init_db()
     logger.info("listen_watch 启动")
+    logger.info("运行配置: resource=%s, 日记目录=%s", os.getenv("VOLCENGINE_RESOURCE_ID", "volc.bigasr.auc"),
+                os.getenv("OBSIDIAN_JOURNAL_DIR", ""))
+    logger.info("长录音整理与分类: Codex CLI (%s)", os.getenv("MEETING_CODEX_MODEL") or "默认模型")
     try:
         ensure_directory_readable(Path(VOICE_MEMOS_DIR), "Voice Memos 监听目录")
         journal_probe_date = datetime.now()
@@ -303,13 +333,29 @@ if __name__ == "__main__":
     except (PermissionError, FileNotFoundError) as e:
         logger.warning("启动校验未通过（将在运行中重试）: %s", e)
 
-    # 补处理启动前遗漏的文件
+    from listen_watch.work_queue import WorkQueue
+    queue = WorkQueue(on_new_memo, lambda p: (get_audio_duration_seconds(p) or 0) > MEETING_THRESHOLD_MINUTES * 60)
+    queue.start()
+
+    # 补处理未成功的文件；历史 skipped 保持原样，由清单核对后单独补录。
     missed = get_unprocessed(Path(VOICE_MEMOS_DIR))
     if missed:
         logger.info("发现 %d 个未处理文件，开始补处理...", len(missed))
         for p in missed:
-            on_new_memo(p)
+            queue.submit(p)
 
-    watcher = VoiceMemoWatcher(VOICE_MEMOS_DIR, on_new_memo)
-    watcher.run_forever()
+    watcher = VoiceMemoWatcher(VOICE_MEMOS_DIR, queue.submit)
+    try:
+        watcher.run_forever(on_tick=lambda: [queue.submit(p) for p in _get_today_unprocessed()])
+    finally:
+        queue.stop()
     logger.info("listen_watch 已退出")
+
+
+if __name__ == "__main__":
+    from listen_watch.locking import file_lock
+    try:
+        with file_lock("listen-watch-daemon", blocking=False):
+            run()
+    except BlockingIOError:
+        logger.info("listen_watch 已在运行，退出重复实例")

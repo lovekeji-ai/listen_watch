@@ -10,14 +10,16 @@ GitHub: https://github.com/lovekeji-ai/listen_watch
 - 文件监听：watchdog
 - 语音转写：火山引擎豆包语音 API（`/api/v3/auc/bigmodel`）
   - 本地文件先上传阿里云 OSS，取签名 URL 传给豆包，转写完删除
-- AI 处理：统一接口 + Adapter 模式（Kimi MVP，DeepSeek/Claude 备用）
-  - 切换：`.env` 中 `AI_PROVIDER` / `AI_FALLBACK_PROVIDER`
-  - Kimi 使用模型：`kimi-k2-0711-preview`
+- 长录音整理与分类：通过已登录的 Codex CLI 调用 `codex exec`，按 JSON Schema 返回结构化结果
 - Obsidian 写入：直接操作 Markdown 文件
 - 已处理追踪：SQLite（`~/.listen_watch/processed.db`）
 - 运行方式：手动（`python main.py`）或 launchd（`install.sh`）
 
 ## 关键文件
+- `listen_watch/transcript.py` — 结构化分句、时间戳、说话人编号，库外原稿缓存
+- `listen_watch/meeting.py` — 长录音分段会议整理、证据校验、独立入库和日记摘要
+- `listen_watch/work_queue.py` — 短录音/会议独立队列，云端任务未完成时让出线程
+- `recordings.py` — 真实接口 probe、库外 preview、历史 report、显式单条 process
 - `main.py` — 入口，含日志配置、重试逻辑、启动补处理
 - `listen_watch/watcher.py` — watchdog 文件监听，等待文件写入稳定
 - `listen_watch/transcriber.py` — OSS 上传 + 豆包转写 + OSS 清理
@@ -80,6 +82,15 @@ class ProcessedMemo:
 - 日志：`~/.listen_watch/listen_watch.log` 和 `error.log`（各保留 15 天）
 
 ## 注意事项
+- 会议日记标题与原语音条目对齐：`HH:MM · 录音 xxx · 内容标题`，保留原始录音名，时长放正文；没有显示标题时使用源文件名。
+- 后台启动以项目 `.env` 为准，覆盖从 macOS 启动环境继承的旧值；启动日志记录实际日记目录。服务明确返回静音终态时停止兜底和重复提交，保留终态缓存。
+- 当前本机语音资源为录音文件识别 1.0（`VOLCENGINE_RESOURCE_ID=volc.bigasr.auc`），用户因 2.0 配额用尽要求切换；不自动切回 2.0。提交/查询地址相同，长会议说话人参数仍保留。
+- 当前流程：不足 3 秒跳过；3 秒至 10 分钟写日记原文；超过 10 分钟将整理稿与完整逐字稿写进同一篇笔记，并在录音当日日记留摘要和链接。`MEETING_THRESHOLD_MINUTES` 是分流阈值，旧 `MAX_TRANSCRIBE_MINUTES` 不再用于跳过。
+- 家庭长录音统一写入 `4 家庭/5 对话录音`。配置 `OBSIDIAN_FAMILY_DIR` 时使用该家庭根目录下的 `5 对话录音`。
+- 长会议请求 `enable_speaker_info=true`、`show_utterances=true`、`ssd_version="300"`。正式说话人字段为 `utterances[].additions.speaker`。分离编号不等于已确认真人身份，匿名第一人称不能认领为本人。
+- 云端任务 ID 持久化到 `~/.listen_watch/jobs/`，排队/处理中不重新上传、不启用本地兜底。原始响应和分句备份在 `~/.listen_watch/transcripts/`。
+- 历史 skipped 不自动补录；先用 `recordings.py report` 核对已有会议。后台服务、单条补录和文件写入使用跨进程锁与来源标记去重。
+- 用 `MEETING_CODEX_BIN` 配置后台可执行文件路径，用 `MEETING_CODEX_MODEL` 覆盖 Codex CLI 自带的默认模型。方向/人/项目等缺少依据时留空；行动项暂存正文，不自动写滴答。
 - `.env` 含 API Key，已在 `.gitignore` 中，不得提交
 - `com.keji.listen-watch.plist` 含本机路径，已在 `.gitignore` 中，用 `install.sh` 生成
 - launchd 运行时需要给 `/usr/bin/python3` 授予「完全磁盘访问权限」

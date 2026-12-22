@@ -76,7 +76,7 @@ class VoiceMemoWatcher:
             self._observer.join()
             logger.info("监听已停止")
 
-    def run_forever(self):
+    def run_forever(self, on_tick=None):
         """阻塞运行，直到 KeyboardInterrupt。权限不足时每 30 秒重试一次。"""
         while True:
             try:
@@ -89,8 +89,15 @@ class VoiceMemoWatcher:
                 except KeyboardInterrupt:
                     return
         try:
+            last_scan = time.monotonic()
             while True:
                 time.sleep(1)
+                if on_tick is not None and time.monotonic() - last_scan >= 60:
+                    try:
+                        on_tick()
+                    except Exception:
+                        logger.exception("补漏扫描失败")
+                    last_scan = time.monotonic()
         except KeyboardInterrupt:
             pass
         finally:

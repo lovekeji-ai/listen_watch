@@ -60,7 +60,7 @@ def is_processed(path: Path) -> bool:
             "SELECT status FROM processed_files WHERE file_path = ?",
             (str(path),)
         ).fetchone()
-    return row is not None and row["status"] == "success"
+    return row is not None and row["status"] in ("success", "skipped")
 
 
 def get_transcription(path: Path) -> Optional[str]:
@@ -140,6 +140,11 @@ def mark_success(path: Path) -> None:
     """标记文件处理成功。"""
     _set_status(path, "success")
     logger.debug("标记成功: %s", path.name)
+
+
+def mark_pending(path: Path) -> None:
+    """仅供显式单条补录使用；不会批量重置历史 skipped。"""
+    _set_status(path, "pending")
 
 
 def mark_skipped(path: Path) -> None:

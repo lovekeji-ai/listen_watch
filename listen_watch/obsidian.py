@@ -2,16 +2,20 @@ import os
 import re
 import json
 import logging
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
 logger = logging.getLogger(__name__)
+_journal_lock = threading.RLock()
 
 JOURNAL_DIR = os.getenv("OBSIDIAN_JOURNAL_DIR", "")
 DATE_FORMAT = os.getenv("OBSIDIAN_DATE_FORMAT", "%Y-%m-%d")
 SECTION_HEADING = "## 语音记录"
 VAULT_DIR = os.getenv("OBSIDIAN_VAULT_DIR", "")
+DIARY_PARAGRAPH_LENGTH = 150
+SENTENCE_END = re.compile(r"""(?:[。！？!?]+|\.(?=["'”’」』）)]*(?:\s|$)))["'”’」』）)]*""")
 
 
 def _vault_root(journal_dir: str) -> Optional[Path]:
@@ -48,7 +52,31 @@ def _journal_path(date: Optional[datetime] = None) -> Path:
     """返回当天日记文件的路径。"""
     d = date or datetime.now()
     filename = d.strftime(DATE_FORMAT) + ".md"
-    return Path(JOURNAL_DIR) / filename
+    directory = Path(JOURNAL_DIR).expanduser()
+    direct = directory / filename
+    if direct.exists():
+        return direct
+    # 历史日记部分在月份子目录，补录时不要在根目录再建一份。
+    matches = sorted(directory.rglob(filename)) if directory.exists() else []
+    if len(matches) > 1:
+        raise ValueError(f"同日期日记有多份，请先确认写入目标: {filename}")
+    return matches[0] if matches else direct
+
+
+def _format_transcript(text: str) -> str:
+    """在完整转写的句末分段，保留原有段落和措辞。"""
+    paragraphs = []
+    for paragraph in re.split(r"\n[ \t\r]*\n", text.strip()):
+        start = 0
+        for match in SENTENCE_END.finditer(paragraph):
+            end = match.end()
+            if end - start >= DIARY_PARAGRAPH_LENGTH:
+                paragraphs.append(paragraph[start:end].strip())
+                start = end
+        remaining = paragraph[start:].strip()
+        if remaining:
+            paragraphs.append(remaining)
+    return "\n\n".join(paragraphs)
 
 
 def _format_entry(memo, recorded_at: Optional[datetime] = None) -> str:
@@ -73,7 +101,7 @@ def _format_entry(memo, recorded_at: Optional[datetime] = None) -> str:
             lines.append(f"- [ ] {todo}")
         lines.append("")
 
-    lines += [memo.original_text, ""]
+    lines += [_format_transcript(memo.original_text), ""]
 
     return "\n".join(lines)
 
@@ -119,7 +147,18 @@ def ensure_journal_exists(date: Optional[datetime] = None) -> Path:
     return path
 
 
-def append_memo(memo, recorded_at: Optional[datetime] = None) -> None:
+def append_memo(memo, recorded_at: Optional[datetime] = None, source_key: str = "") -> None:
+    append_entry(_format_entry(memo, recorded_at), recorded_at, source_key)
+
+
+def append_entry(entry: str, recorded_at: Optional[datetime] = None, source_key: str = "") -> None:
+    from listen_watch.locking import file_lock
+    with _journal_lock:
+        with file_lock("journal:" + str(_journal_path(recorded_at).resolve())):
+            _append_entry_locked(entry, recorded_at, source_key)
+
+
+def _append_entry_locked(entry: str, recorded_at: Optional[datetime], source_key: str) -> None:
     """
     将处理后的语音备忘录追加写入当天 Obsidian 日记。
     - 文件不存在：自动调用 ensure_journal_exists() 创建
@@ -130,8 +169,13 @@ def append_memo(memo, recorded_at: Optional[datetime] = None) -> None:
     if not path.exists():
         path = ensure_journal_exists(recorded_at)
 
-    entry = _format_entry(memo, recorded_at)
     content = path.read_text(encoding="utf-8")
+    if source_key:
+        marker = f"<!-- listen-watch:{source_key} -->"
+        if marker in content:
+            logger.info("日记已包含此录音，跳过重复写入: %s", source_key)
+            return
+        entry = marker + "\n" + entry
 
     if SECTION_HEADING not in content:
         # 章节不存在，追加到文件末尾
@@ -166,5 +210,17 @@ def append_memo(memo, recorded_at: Optional[datetime] = None) -> None:
             after = "".join(lines[insert_idx:])
             new_content = before + "\n\n" + entry + "\n" + after
 
-    path.write_text(new_content, encoding="utf-8")
+    from listen_watch.transcript import atomic_write
+    if new_content.startswith("---\n"):
+        end = re.search(r"(?m)^---[ \t]*$", new_content[4:])
+        if end:
+            offset = end.start() + 4
+            header = new_content[:offset]
+            updated = f"updated: {datetime.now():%Y-%m-%d}"
+            if re.search(r"(?m)^updated:", header):
+                header = re.sub(r"(?m)^updated:.*$", updated, header, count=1)
+            else:
+                header = header.rstrip("\n") + "\n" + updated + "\n"
+            new_content = header + new_content[offset:]
+    atomic_write(path, new_content)
     logger.info("已写入日记: %s", path.name)
