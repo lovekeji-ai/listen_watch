@@ -2,7 +2,9 @@ import logging
 import logging.handlers
 import os
 import re
+import sqlite3
 import time
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -119,15 +121,32 @@ def get_audio_duration_seconds(path: Path) -> Optional[float]:
         return None
 
 
-def get_memo_title(path: Path) -> Optional[str]:
-    """从 m4a 元数据读取 iOS 语音备忘录标题（©nam），读取失败返回 None。"""
+def _title_from_voice_memos_db(path: Path) -> Optional[str]:
+    """从录音同目录的 CloudRecordings.db 只读查询标题，查不到返回 None。"""
+    db_path = path.parent / "CloudRecordings.db"
+    if not db_path.exists():
+        return None
     try:
-        audio = MP4(path)
-        titles = audio.tags.get("©nam")
-        return titles[0] if titles else None
+        with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as conn:
+            # 列名虽叫 ENCRYPTED，实际是明文标题；ZCUSTOMLABEL 在新版里只是时间戳。
+            row = conn.execute(
+                "SELECT ZENCRYPTEDTITLE FROM ZCLOUDRECORDING WHERE ZPATH = ?", (path.name,)
+            ).fetchone()
+    except sqlite3.Error as e:
+        logger.warning("无法从语音备忘录数据库读取标题 %s: %s", path.name, e)
+        return None
+    return (row[0] or None) if row else None
+
+
+def get_memo_title(path: Path) -> Optional[str]:
+    """读取录音标题：优先 m4a 元数据（©nam），新版系统不再写入该字段时查语音备忘录数据库。"""
+    try:
+        titles = (MP4(path).tags or {}).get("©nam")
+        if titles and titles[0]:
+            return titles[0]
     except Exception as e:
         logger.warning("无法读取录音标题 %s: %s", path.name, e)
-        return None
+    return _title_from_voice_memos_db(path)
 
 
 # ── 核心处理 ──────────────────────────────────────────────────────
